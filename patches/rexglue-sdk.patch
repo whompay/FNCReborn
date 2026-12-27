@@ -50,6 +50,18 @@ index 2cf24c4..77833ea 100644
  REXCVAR_DECLARE(bool, readback_memexport);
  REXCVAR_DECLARE(bool, readback_memexport_fast);
  REXCVAR_DECLARE(bool, occlusion_query_enable);
+diff --git a/include/rex/ppc.h b/include/rex/ppc.h
+index 63c5ab5..255df71 100644
+--- a/include/rex/ppc.h
++++ b/include/rex/ppc.h
+@@ -17,6 +17,7 @@
+ #include <rex/ppc/context.h>
+ #include <rex/ppc/function.h>
+ #include <rex/ppc/intrinsics.h>
++#include <rex/ppc/nan_repair.h>
+ #include <rex/ppc/stack.h>
+ 
+ // Consumer-facing using declarations
 diff --git a/include/rex/ppc/context.h b/include/rex/ppc/context.h
 index 0ede542..bba3dc3 100644
 --- a/include/rex/ppc/context.h
@@ -148,6 +160,138 @@ index 611a52f..5c5c74f 100644
      if (!v) {
        return nullptr;
      }
+diff --git a/include/rex/ppc/nan_repair.h b/include/rex/ppc/nan_repair.h
+new file mode 100644
+index 0000000..610b74e
+--- /dev/null
++++ b/include/rex/ppc/nan_repair.h
+@@ -0,0 +1,126 @@
++/**
++ * @file        ppc/nan_repair.h
++ * @brief       Optional replacement of newly created NaNs in recompiled code
++ *
++ * With rex::ppc::nan_repair set, a float operation whose result is NaN although
++ * none of its inputs were gives 0 instead. NaNs that were already in the inputs
++ * pass through unchanged. The generated code uses the REX_NR_* macros below.
++ */
++
++#pragma once
++
++#include <atomic>
++#include <cmath>
++
++#include <rex/ppc/intrinsics.h>
++
++#include <simde/x86/fma.h>
++
++namespace rex::ppc {
++
++inline std::atomic<bool> nan_repair{true};
++
++// Bit i set: lane i is NaN.
++__attribute__((always_inline)) inline int nr_mask(simde__m128 v) {
++  return simde_mm_movemask_ps(simde_mm_cmpunord_ps(v, v));
++}
++
++__attribute__((noinline, cold)) inline simde__m128 nr_clear(simde__m128 r, int lanes) {
++  if (!nan_repair.load(std::memory_order_relaxed))
++    return r;
++  alignas(16) float f[4];
++  simde_mm_store_ps(f, r);
++  for (int i = 0; i < 4; i++)
++    if (lanes & (1 << i))
++      f[i] = 0.0f;
++  return simde_mm_load_ps(f);
++}
++
++// Element-wise operations.
++__attribute__((always_inline)) inline simde__m128 nr_vec(simde__m128 r, simde__m128 a,
++                                                         simde__m128 b, simde__m128 c) {
++  int nan = nr_mask(r);
++  if (nan) [[unlikely]] {
++    int created = nan & ~(nr_mask(a) | nr_mask(b) | nr_mask(c));
++    if (created)
++      return nr_clear(r, created);
++  }
++  return r;
++}
++
++// Dot products: a NaN goes to every lane; only the lanes in the high nibble of
++// `mask` are inputs.
++__attribute__((always_inline)) inline simde__m128 nr_dot(simde__m128 r, int mask, simde__m128 a,
++                                                         simde__m128 b) {
++  int nan = nr_mask(r);
++  if (nan) [[unlikely]] {
++    if (!((nr_mask(a) | nr_mask(b)) & (mask >> 4)))
++      return nr_clear(r, nan);
++  }
++  return r;
++}
++
++__attribute__((noinline, cold)) inline double nr_scalar(double r, double a, double b = 0,
++                                                        double c = 0) {
++  if (a != a || b != b || c != c)
++    return r;
++  return nan_repair.load(std::memory_order_relaxed) ? 0.0 : r;
++}
++
++}  // namespace rex::ppc
++
++#define REX_NR_ADD(a, b)                                   \
++  ({                                                       \
++    simde__m128 _a = (a), _b = (b);                        \
++    rex::ppc::nr_vec(simde_mm_add_ps(_a, _b), _a, _b, _b); \
++  })
++#define REX_NR_SUB(a, b)                                   \
++  ({                                                       \
++    simde__m128 _a = (a), _b = (b);                        \
++    rex::ppc::nr_vec(simde_mm_sub_ps(_a, _b), _a, _b, _b); \
++  })
++#define REX_NR_MUL(a, b)                                   \
++  ({                                                       \
++    simde__m128 _a = (a), _b = (b);                        \
++    rex::ppc::nr_vec(simde_mm_mul_ps(_a, _b), _a, _b, _b); \
++  })
++#define REX_NR_DIV(a, b)                                   \
++  ({                                                       \
++    simde__m128 _a = (a), _b = (b);                        \
++    rex::ppc::nr_vec(simde_mm_div_ps(_a, _b), _a, _b, _b); \
++  })
++#define REX_NR_SQRT(a)                                  \
++  ({                                                    \
++    simde__m128 _a = (a);                               \
++    rex::ppc::nr_vec(simde_mm_sqrt_ps(_a), _a, _a, _a); \
++  })
++#define REX_NR_FMADD(a, b, c)                                    \
++  ({                                                             \
++    simde__m128 _a = (a), _b = (b), _c = (c);                    \
++    rex::ppc::nr_vec(simde_mm_fmadd_ps(_a, _b, _c), _a, _b, _c); \
++  })
++#define REX_NR_FMSUB(a, b, c)                                    \
++  ({                                                             \
++    simde__m128 _a = (a), _b = (b), _c = (c);                    \
++    rex::ppc::nr_vec(simde_mm_fmsub_ps(_a, _b, _c), _a, _b, _c); \
++  })
++#define REX_NR_DP(a, b, mask)                                      \
++  ({                                                               \
++    simde__m128 _a = (a), _b = (b);                                \
++    rex::ppc::nr_dot(simde_mm_dp_ps(_a, _b, mask), mask, _a, _b); \
++  })
++#define REX_NR_LOG2F(x)                         \
++  ({                                            \
++    float _x = (x), _r = log2f(_x);             \
++    if (_r != _r) [[unlikely]]                  \
++      _r = float(rex::ppc::nr_scalar(_r, _x));  \
++    _r;                                         \
++  })
++// dst = expr, followed by the f64 inputs of expr.
++#define REX_NR_SET(dst, expr, ...)                \
++  do {                                            \
++    double _r = (expr);                           \
++    if (_r != _r) [[unlikely]]                    \
++      _r = rex::ppc::nr_scalar(_r, __VA_ARGS__);  \
++    dst = _r;                                     \
++  } while (0)
 diff --git a/include/rex/thread.h b/include/rex/thread.h
 index 30b207d..2f9cdc4 100644
 --- a/include/rex/thread.h
@@ -169,11 +313,275 @@ index 30b207d..2f9cdc4 100644
  // Memory barrier (request - may be ignored).
  void SyncMemory();
  
+diff --git a/src/codegen/builders/builder_context.h b/src/codegen/builders/builder_context.h
+index 33ac6d0..ceb342e 100644
+--- a/src/codegen/builders/builder_context.h
++++ b/src/codegen/builders/builder_context.h
+@@ -269,6 +269,9 @@ struct BuilderContext {
+    */
+   void emit_vec_fp_binary(const char* simd_op);
+ 
++  /** Like emit_vec_fp_binary, through REX_NR_<op> (see rex/ppc/nan_repair.h). */
++  void emit_vec_fp_checked(const char* op);
++
+   /**
+    * @brief Emit unary float vector operation: vD = op(vA)
+    * @param simd_expr SIMDE expression for the operation (will be wrapped in store)
+diff --git a/src/codegen/builders/context.cpp b/src/codegen/builders/context.cpp
+index f78e0d8..998e50b 100644
+--- a/src/codegen/builders/context.cpp
++++ b/src/codegen/builders/context.cpp
+@@ -431,6 +431,13 @@ void BuilderContext::emit_vec_fp_binary(const char* simd_op) {
+       v(insn.operands[0]), simd_op, v(insn.operands[1]), v(insn.operands[2]));
+ }
+ 
++void BuilderContext::emit_vec_fp_checked(const char* op) {
++  println(
++      "\tsimde_mm_store_ps({}.f32, REX_NR_{}(simde_mm_load_ps({}.f32), "
++      "simde_mm_load_ps({}.f32)));",
++      v(insn.operands[0]), op, v(insn.operands[1]), v(insn.operands[2]));
++}
++
+ void BuilderContext::emit_vec_fp_unary_expr(std::string_view simd_expr) {
+   auto vD = v(insn.operands[0]);
+   auto vA = v(insn.operands[1]);
+diff --git a/src/codegen/builders/floating_point.cpp b/src/codegen/builders/floating_point.cpp
+index 1702241..73928fb 100644
+--- a/src/codegen/builders/floating_point.cpp
++++ b/src/codegen/builders/floating_point.cpp
+@@ -122,20 +122,22 @@ bool build_fcmpo(BuilderContext& ctx) {
+ }
+ 
+ //=============================================================================
+-// Addition
++// Addition (REX_NR_SET: see rex/ppc/nan_repair.h)
+ //=============================================================================
+ 
+ bool build_fadd(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = {}.f64 + {}.f64;", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]));
++  ctx.println("\tREX_NR_SET({0}.f64, {1}.f64 + {2}.f64, {1}.f64, {2}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]),
++              ctx.f(ctx.insn.operands[2]));
+   return true;
+ }
+ 
+ bool build_fadds(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = double(float({}.f64 + {}.f64));", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]));
++  ctx.println("\tREX_NR_SET({0}.f64, double(float({1}.f64 + {2}.f64)), {1}.f64, {2}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]),
++              ctx.f(ctx.insn.operands[2]));
+   return true;
+ }
+ 
+@@ -145,15 +147,17 @@ bool build_fadds(BuilderContext& ctx) {
+ 
+ bool build_fsub(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = {}.f64 - {}.f64;", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]));
++  ctx.println("\tREX_NR_SET({0}.f64, {1}.f64 - {2}.f64, {1}.f64, {2}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]),
++              ctx.f(ctx.insn.operands[2]));
+   return true;
+ }
+ 
+ bool build_fsubs(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = double(float({}.f64 - {}.f64));", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]));
++  ctx.println("\tREX_NR_SET({0}.f64, double(float({1}.f64 - {2}.f64)), {1}.f64, {2}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]),
++              ctx.f(ctx.insn.operands[2]));
+   return true;
+ }
+ 
+@@ -163,15 +167,17 @@ bool build_fsubs(BuilderContext& ctx) {
+ 
+ bool build_fmul(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = {}.f64 * {}.f64;", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]));
++  ctx.println("\tREX_NR_SET({0}.f64, {1}.f64 * {2}.f64, {1}.f64, {2}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]),
++              ctx.f(ctx.insn.operands[2]));
+   return true;
+ }
+ 
+ bool build_fmuls(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = double(float({}.f64 * {}.f64));", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]));
++  ctx.println("\tREX_NR_SET({0}.f64, double(float({1}.f64 * {2}.f64)), {1}.f64, {2}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]),
++              ctx.f(ctx.insn.operands[2]));
+   return true;
+ }
+ 
+@@ -181,15 +187,17 @@ bool build_fmuls(BuilderContext& ctx) {
+ 
+ bool build_fdiv(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = {}.f64 / {}.f64;", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]));
++  ctx.println("\tREX_NR_SET({0}.f64, {1}.f64 / {2}.f64, {1}.f64, {2}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]),
++              ctx.f(ctx.insn.operands[2]));
+   return true;
+ }
+ 
+ bool build_fdivs(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = double(float({}.f64 / {}.f64));", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]));
++  ctx.println("\tREX_NR_SET({0}.f64, double(float({1}.f64 / {2}.f64)), {1}.f64, {2}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]),
++              ctx.f(ctx.insn.operands[2]));
+   return true;
+ }
+ 
+@@ -199,15 +207,15 @@ bool build_fdivs(BuilderContext& ctx) {
+ 
+ bool build_fmadd(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = std::fma({}.f64, {}.f64, {}.f64);", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
++  ctx.println("\tREX_NR_SET({0}.f64, std::fma({1}.f64, {2}.f64, {3}.f64), {1}.f64, {2}.f64, {3}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
+               ctx.f(ctx.insn.operands[3]));
+   return true;
+ }
+ 
+ bool build_fmadds(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = double(float(std::fma({}.f64, {}.f64, {}.f64)));",
++  ctx.println("\tREX_NR_SET({0}.f64, double(float(std::fma({1}.f64, {2}.f64, {3}.f64))), {1}.f64, {2}.f64, {3}.f64);",
+               ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
+               ctx.f(ctx.insn.operands[3]));
+   return true;
+@@ -215,15 +223,15 @@ bool build_fmadds(BuilderContext& ctx) {
+ 
+ bool build_fmsub(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = std::fma({}.f64, {}.f64, -{}.f64);", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
++  ctx.println("\tREX_NR_SET({0}.f64, std::fma({1}.f64, {2}.f64, -{3}.f64), {1}.f64, {2}.f64, {3}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
+               ctx.f(ctx.insn.operands[3]));
+   return true;
+ }
+ 
+ bool build_fmsubs(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = double(float(std::fma({}.f64, {}.f64, -{}.f64)));",
++  ctx.println("\tREX_NR_SET({0}.f64, double(float(std::fma({1}.f64, {2}.f64, -{3}.f64))), {1}.f64, {2}.f64, {3}.f64);",
+               ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
+               ctx.f(ctx.insn.operands[3]));
+   return true;
+@@ -231,15 +239,15 @@ bool build_fmsubs(BuilderContext& ctx) {
+ 
+ bool build_fnmadd(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = -std::fma({}.f64, {}.f64, {}.f64);", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
++  ctx.println("\tREX_NR_SET({0}.f64, -std::fma({1}.f64, {2}.f64, {3}.f64), {1}.f64, {2}.f64, {3}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
+               ctx.f(ctx.insn.operands[3]));
+   return true;
+ }
+ 
+ bool build_fnmadds(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = double(float(-std::fma({}.f64, {}.f64, {}.f64)));",
++  ctx.println("\tREX_NR_SET({0}.f64, double(float(-std::fma({1}.f64, {2}.f64, {3}.f64))), {1}.f64, {2}.f64, {3}.f64);",
+               ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
+               ctx.f(ctx.insn.operands[3]));
+   return true;
+@@ -247,15 +255,15 @@ bool build_fnmadds(BuilderContext& ctx) {
+ 
+ bool build_fnmsub(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = -std::fma({}.f64, {}.f64, -{}.f64);", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
++  ctx.println("\tREX_NR_SET({0}.f64, -std::fma({1}.f64, {2}.f64, -{3}.f64), {1}.f64, {2}.f64, {3}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
+               ctx.f(ctx.insn.operands[3]));
+   return true;
+ }
+ 
+ bool build_fnmsubs(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = double(float(-std::fma({}.f64, {}.f64, -{}.f64)));",
++  ctx.println("\tREX_NR_SET({0}.f64, double(float(-std::fma({1}.f64, {2}.f64, -{3}.f64))), {1}.f64, {2}.f64, {3}.f64);",
+               ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
+               ctx.f(ctx.insn.operands[3]));
+   return true;
+@@ -267,28 +275,29 @@ bool build_fnmsubs(BuilderContext& ctx) {
+ 
+ bool build_fres(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = double(float(1.0 / {}.f64));", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]));
++  ctx.println("\tREX_NR_SET({0}.f64, double(float(1.0 / {1}.f64)), {1}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]));
+   return true;
+ }
+ 
+ bool build_frsqrte(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = double(float(1.0 / sqrt({}.f64)));", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]));
++  ctx.println("\tREX_NR_SET({0}.f64, double(float(1.0 / sqrt({1}.f64))), {1}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]));
+   return true;
+ }
+ 
+ bool build_fsqrt(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = sqrt({}.f64);", ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]));
++  ctx.println("\tREX_NR_SET({0}.f64, sqrt({1}.f64), {1}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]));
+   return true;
+ }
+ 
+ bool build_fsqrts(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = double(float(sqrt({}.f64)));", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]));
++  ctx.println("\tREX_NR_SET({0}.f64, double(float(sqrt({1}.f64))), {1}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]));
+   return true;
+ }
+ 
 diff --git a/src/codegen/builders/vector.cpp b/src/codegen/builders/vector.cpp
-index cbdd7f7..d646fc8 100644
+index cbdd7f7..79a9a14 100644
 --- a/src/codegen/builders/vector.cpp
 +++ b/src/codegen/builders/vector.cpp
-@@ -92,21 +92,24 @@ bool build_vmulfp128(BuilderContext& ctx) {
+@@ -74,39 +74,42 @@ namespace rex::codegen {
+ 
+ bool build_vaddfp(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(true);
+-  ctx.emit_vec_fp_binary("add");
++  ctx.emit_vec_fp_checked("ADD");
+   return true;
+ }
+ 
+ bool build_vsubfp(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(true);
+-  ctx.emit_vec_fp_binary("sub");
++  ctx.emit_vec_fp_checked("SUB");
+   return true;
+ }
+ 
+ bool build_vmulfp128(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(true);
+-  ctx.emit_vec_fp_binary("mul");
++  ctx.emit_vec_fp_checked("MUL");
+   return true;
+ }
  
  bool build_vmaddfp(BuilderContext& ctx) {
    ctx.emit_set_flush_mode(true);
@@ -183,7 +591,7 @@ index cbdd7f7..d646fc8 100644
    ctx.println(
 -      "\tsimde_mm_store_ps({}.f32, simde_mm_add_ps(simde_mm_mul_ps(simde_mm_load_ps({}.f32), "
 -      "simde_mm_load_ps({}.f32)), simde_mm_load_ps({}.f32)));",
-+      "\tsimde_mm_store_ps({}.f32, simde_mm_fmadd_ps(simde_mm_load_ps({}.f32), "
++      "\tsimde_mm_store_ps({}.f32, REX_NR_FMADD(simde_mm_load_ps({}.f32), "
 +      "simde_mm_load_ps({}.f32), simde_mm_load_ps({}.f32)));",
        ctx.v(ctx.insn.operands[0]), ctx.v(ctx.insn.operands[1]), ctx.v(ctx.insn.operands[2]),
        ctx.v(ctx.insn.operands[3]));
@@ -198,11 +606,29 @@ index cbdd7f7..d646fc8 100644
        "\tsimde_mm_store_ps({}.f32, "
 -      "simde_mm_xor_ps(simde_mm_sub_ps(simde_mm_mul_ps(simde_mm_load_ps({}.f32), "
 -      "simde_mm_load_ps({}.f32)), simde_mm_load_ps({}.f32)), "
-+      "simde_mm_xor_ps(simde_mm_fmsub_ps(simde_mm_load_ps({}.f32), "
++      "simde_mm_xor_ps(REX_NR_FMSUB(simde_mm_load_ps({}.f32), "
 +      "simde_mm_load_ps({}.f32), simde_mm_load_ps({}.f32)), "
        "simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x80000000)))));",
        ctx.v(ctx.insn.operands[0]), ctx.v(ctx.insn.operands[1]), ctx.v(ctx.insn.operands[2]),
        ctx.v(ctx.insn.operands[3]));
+@@ -128,7 +131,7 @@ bool build_vminfp(BuilderContext& ctx) {
+ bool build_vrefp(BuilderContext& ctx) {
+   // TODO: see if we can use rcp safely
+   ctx.emit_set_flush_mode(true);
+-  ctx.emit_vec_fp_unary_expr("simde_mm_div_ps(simde_mm_set1_ps(1), simde_mm_load_ps({vA}.f32))");
++  ctx.emit_vec_fp_unary_expr("REX_NR_DIV(simde_mm_set1_ps(1), simde_mm_load_ps({vA}.f32))");
+   return true;
+ }
+ 
+@@ -136,7 +139,7 @@ bool build_vrsqrtefp(BuilderContext& ctx) {
+   // TODO: see if we can use rsqrt safely
+   ctx.emit_set_flush_mode(true);
+   ctx.emit_vec_fp_unary_expr(
+-      "simde_mm_div_ps(simde_mm_set1_ps(1), simde_mm_sqrt_ps(simde_mm_load_ps({vA}.f32)))");
++      "REX_NR_DIV(simde_mm_set1_ps(1), REX_NR_SQRT(simde_mm_load_ps({vA}.f32)))");
+   return true;
+ }
+ 
 @@ -147,11 +150,18 @@ bool build_vexptefp(BuilderContext& ctx) {
    auto vA = ctx.v(ctx.insn.operands[1]);
    ctx.emit_set_flush_mode(true);
@@ -245,6 +671,33 @@ index cbdd7f7..d646fc8 100644
    ctx.println("\t}}");
    return true;
  }
+@@ -174,7 +191,7 @@ bool build_vlogefp(BuilderContext& ctx) {
+   // TODO: vectorize
+   ctx.emit_set_flush_mode(true);
+   for (size_t i = 0; i < 4; i++)
+-    ctx.println("\t{}.f32[{}] = log2f({}.f32[{}]);", ctx.v(ctx.insn.operands[0]), i,
++    ctx.println("\t{}.f32[{}] = REX_NR_LOG2F({}.f32[{}]);", ctx.v(ctx.insn.operands[0]), i,
+                 ctx.v(ctx.insn.operands[1]), i);
+   return true;
+ }
+@@ -188,7 +205,7 @@ bool build_vmsum3fp128(BuilderContext& ctx) {
+   // 0xEF = dot(yzw) with result broadcast to all elements (see constants doc)
+   ctx.emit_set_flush_mode(true);
+   ctx.println(
+-      "\tsimde_mm_store_ps({}.f32, simde_mm_dp_ps(simde_mm_load_ps({}.f32), "
++      "\tsimde_mm_store_ps({}.f32, REX_NR_DP(simde_mm_load_ps({}.f32), "
+       "simde_mm_load_ps({}.f32), 0xEF));",
+       ctx.v(ctx.insn.operands[0]), ctx.v(ctx.insn.operands[1]), ctx.v(ctx.insn.operands[2]));
+   return true;
+@@ -198,7 +215,7 @@ bool build_vmsum4fp128(BuilderContext& ctx) {
+   // 4-element dot product: 0xFF = all 4 elements, result to all (see constants doc)
+   ctx.emit_set_flush_mode(true);
+   ctx.println(
+-      "\tsimde_mm_store_ps({}.f32, simde_mm_dp_ps(simde_mm_load_ps({}.f32), "
++      "\tsimde_mm_store_ps({}.f32, REX_NR_DP(simde_mm_load_ps({}.f32), "
+       "simde_mm_load_ps({}.f32), 0xFF));",
+       ctx.v(ctx.insn.operands[0]), ctx.v(ctx.insn.operands[1]), ctx.v(ctx.insn.operands[2]));
+   return true;
 @@ -1095,17 +1112,17 @@ bool build_vpkuhum(BuilderContext& ctx) {
  
  bool build_vpkuhus(BuilderContext& ctx) {

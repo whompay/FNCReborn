@@ -10,6 +10,9 @@
 
 REXCVAR_DEFINE_DOUBLE(fnc_frame_rate, 60.0, "Game",
                       "Frame rate cap. The retail game runs at 30. Set 30 to restore it.");
+REXCVAR_DEFINE_BOOL(fnc_nan_repair, true, "Game",
+                    "Replace newly created NaNs with 0. Without it the boxers and the ring are "
+                    "missing in the last Champion Mode fight.");
 
 // ---------------------------------------------------------------------------
 // 60 FPS.
@@ -24,6 +27,10 @@ REXCVAR_DEFINE_DOUBLE(fnc_frame_rate, 60.0, "Game",
 extern "C" void __imp__sub_827C6380(PPCContext& __restrict ctx, uint8_t* base);
 extern "C" void sub_827C6380(PPCContext& __restrict ctx, uint8_t* base) {
   if (ctx.lr == 0x822A9594 && ctx.f1.f64 == 30.0) {
+    // Runs once, at startup: also the place to apply fnc_nan_repair, which the
+    // recompiled code reads (rex/ppc/nan_repair.h in the SDK patch).
+    rex::ppc::nan_repair = REXCVAR_GET(fnc_nan_repair);
+    REXLOG_INFO("[FNC-NAN] repair {}", REXCVAR_GET(fnc_nan_repair) ? "on" : "off");
     double rate = REXCVAR_GET(fnc_frame_rate);
     if (rate >= 10.0 && rate <= 240.0 && rate != 30.0) {
       REXLOG_INFO("[FNC-60FPS] frame timer 30 Hz -> {:.0f} Hz (fnc_frame_rate)", rate);

@@ -25,6 +25,9 @@ readback_resolve = "smart"
 readback_resolve_smart_skip_steady = true
 primitive_processor_cache_min_indices = 1000000
 
+# Without this the boxers and the ring are missing in the last Champion Mode fight.
+fnc_nan_repair = true
+
 # Texture cache in MB. On a graphics card with 4 GB or less, try 1024 / 2048.
 texture_cache_memory_limit_soft = 4096
 texture_cache_memory_limit_hard = 6144

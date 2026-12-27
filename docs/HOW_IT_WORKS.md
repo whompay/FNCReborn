@@ -37,6 +37,13 @@ In `patches/rexglue-sdk.patch`, `src/codegen/builders/vector.cpp`:
 - **`vpkuhus` / `vpkuwus`.** The old code wrote the destination register while
   still reading the sources, which broke when the destination is also a source
   (as it always is in this game): green blocks in videos.
+- **NaN repair** (`fnc_nan_repair`; also `floating_point.cpp` and
+  `include/rex/ppc/nan_repair.h`). When the last Champion Mode fight (Isaac
+  Frost) loads, both boxers' head positions become NaN, and the boxers and the
+  ring are missing. A float operation whose result is NaN although none of its
+  inputs were now gives 0 instead; NaNs that were already there pass through.
+  This is a workaround: it covers every such operation in the game, because the
+  one that breaks this fight has not been identified.
 
 ## Kernel and system
 
