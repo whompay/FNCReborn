@@ -4,6 +4,10 @@
 // Recompiled functions are weak symbols; defining one here replaces it, and
 // __imp__<name> is always the original.
 
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/ppc.h>
@@ -13,6 +17,12 @@ REXCVAR_DEFINE_DOUBLE(fnc_frame_rate, 60.0, "Game",
 REXCVAR_DEFINE_BOOL(fnc_nan_repair, true, "Game",
                     "Replace newly created NaNs with 0. Without it the boxers and the ring are "
                     "missing in the last Champion Mode fight.");
+REXCVAR_DEFINE_INT32(fnc_sim_timer_mode, 2, "Game",
+                     "Fight timer: 2 = real time (correct speed below 60 fps), -1 = original "
+                     "(fights run in slow motion below 60 fps)");
+REXCVAR_DEFINE_DOUBLE(fnc_sim_timer_cap, 4.0, "Game",
+                      "Largest fight time step in real time mode, in 1/60 s steps (the game uses 3); "
+                      "below 60/cap fps fights slow down again");
 
 // ---------------------------------------------------------------------------
 // 60 FPS.
@@ -20,12 +30,26 @@ REXCVAR_DEFINE_BOOL(fnc_nan_repair, true, "Game",
 // which sub_827C5E60 turns into a tick period (timebase / rate). The game makes
 // exactly two, each once:
 //   sub_822A9570 -> 30 Hz (constant 0x82008430), returns to 0x822A9594  <- changed
-//   sub_822AA558 -> 60 Hz (constant 0x82008454), returns to 0x822AA580  <- untouched
+//   sub_822AA558 -> 60 Hz (constant 0x82008454), returns to 0x822AA580  <- rate untouched,
+//                   mode/cap changed (see "Fight speed" below)
 // The community "Unlock FPS" patch for TU2 (illusion, xenia-canary/game-patches)
 // raises the same 30.0 constant (it sits at 0x82008574 in TU2).
 // ---------------------------------------------------------------------------
+// Guest address -> host pointer (the 0xE0000000+ range is offset by 4 KB).
+static uint8_t* GuestPtr(uint8_t* base, uint32_t a) {
+  return base + a + (a >= 0xE0000000u ? 0x1000u : 0u);
+}
+
 extern "C" void __imp__sub_827C6380(PPCContext& __restrict ctx, uint8_t* base);
 extern "C" void sub_827C6380(PPCContext& __restrict ctx, uint8_t* base) {
+  bool fight_timer = ctx.lr == 0x822AA580 && ctx.f1.f64 == 60.0;
+  if (fight_timer) {
+    int32_t mode = REXCVAR_GET(fnc_sim_timer_mode);
+    if (mode == 1 || mode == 2) {
+      REXLOG_INFO("[FNC-SPEED] fight timer mode {} -> {} (fnc_sim_timer_mode)", ctx.r5.u32, mode);
+      ctx.r5.u64 = uint64_t(mode);
+    }
+  }
   if (ctx.lr == 0x822A9594 && ctx.f1.f64 == 30.0) {
     // Runs once, at startup: also the place to apply fnc_nan_repair, which the
     // recompiled code reads (rex/ppc/nan_repair.h in the SDK patch).
@@ -39,5 +63,48 @@ extern "C" void sub_827C6380(PPCContext& __restrict ctx, uint8_t* base) {
       REXLOG_INFO("[FNC-60FPS] frame timer left at 30 Hz (fnc_frame_rate = {})", rate);
     }
   }
+  uint32_t timer = ctx.r3.u32;
   __imp__sub_827C6380(ctx, base);
+  int32_t mode = REXCVAR_GET(fnc_sim_timer_mode);
+  double cap = REXCVAR_GET(fnc_sim_timer_cap);
+  if (fight_timer && (mode == 1 || mode == 2) && cap >= 1.0 && cap <= 10.0 && cap != 3.0) {
+    // +72 period, +88 largest step (3 periods), both 64-bit timer ticks.
+    uint8_t* p = GuestPtr(base, timer);
+    uint64_t period = __builtin_bswap64(*reinterpret_cast<uint64_t*>(p + 72));
+    *reinterpret_cast<uint64_t*>(p + 88) = __builtin_bswap64(uint64_t(double(period) * cap));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Fight speed below 60 fps.
+// The timer object built by sub_827C6380 has a mode (+56): 0 = every update is
+// one fixed period, 1 = the real time since the last update, 2 = real time
+// capped at +88 (3 periods). The 30 Hz frame timer uses mode 1, but the 60 Hz
+// fight timer (sub_822AA558) uses mode 0, so below 60 fps fights ran in slow
+// motion (about 1/3 speed at 20 fps). fnc_sim_timer_mode switches it to mode 2.
+//
+// That alone is not enough: the fight timer's update (sub_822AA690, this =
+// timer + 176) stores the step of its first call (+32, flag +36) and writes
+// that stored step times the time scale (+28) back to the timer's step (+132,
+// this - 44) on every call, and the fight code uses that value. Clearing the
+// flag before each call makes it store the current step instead.
+// ---------------------------------------------------------------------------
+
+// Fight time advanced so far, in microseconds (fight speed in the F1 counter).
+std::atomic<uint64_t> g_fnc_fight_time_us{0};
+
+extern "C" void __imp__sub_822AA690(PPCContext& __restrict ctx, uint8_t* base);
+extern "C" void sub_822AA690(PPCContext& __restrict ctx, uint8_t* base) {
+  uint32_t self = ctx.r3.u32;  // the original reuses r3 for its tail call
+  int32_t mode = REXCVAR_GET(fnc_sim_timer_mode);
+  if (mode == 1 || mode == 2) {
+    *GuestPtr(base, self + 36) = 0;
+  }
+  __imp__sub_822AA690(ctx, base);
+  uint32_t bits = __builtin_bswap32(*reinterpret_cast<uint32_t*>(GuestPtr(base, self - 44)));
+  float step;
+  std::memcpy(&step, &bits, sizeof(step));
+  if (step > 0.0f && step < 1.0f) {
+    g_fnc_fight_time_us.fetch_add(uint64_t(double(step) * 1e6), std::memory_order_relaxed);
+  }
 }
