@@ -1,14 +1,20 @@
-## FNC Reborn 1.0
+## FNC Reborn 1.1
 
-The first release of FNC Reborn, a native Windows port of Fight Night Champion
-(Xbox 360).
+- **Last Champion Mode fight:** the boxers and the ring are no longer missing.
+  Thanks to @birinightpagode (#40).
+- **Fight speed:** fights should no longer run in slow motion when the game drops
+  below 60 FPS. F1 now also shows the fight speed. Thanks to @titooo7 (#2).
+- **More frame rates:** 165, 180 and 240 FPS in Settings > DISPLAY. Thanks to
+  @HonzoNebro (#20).
+- **Linux:** fixes for building the recompiler on a Linux PC. Thanks to
+  @HonzoNebro (#19).
+- **Building the game** uses less memory, so it should no longer run out on PCs
+  with 16 GB of RAM. It can take a little longer.
+- **Crash reports** now also cover crashes where the game stops itself.
 
-- Fight Now, Legacy mode, Champion mode, Create a Fighter, saving and loading,
-  with sound.
-- 60 FPS by default; 30, 120 and 144 in the new Settings > DISPLAY tab, along
-  with VSync, resolution scale, anti-aliasing and fullscreen.
-- A camera behind your boxer: press Back on the controller (or F2).
-- Older CPUs get a compatible build automatically.
+Known issue: the last Champion Mode fight crashed once while testing, right after
+skipping the cutscene before it. If that happens to you, please open an issue and
+attach `FNCReborn_crash.txt` from the `dist` folder.
 
 ## Install or update
 

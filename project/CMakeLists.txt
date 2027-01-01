@@ -40,6 +40,16 @@ rexglue_apply_target_settings(fnc_recomp)
 # The options go on the target as well: CMake compiles the precompiled header
 # from its own source, which carries none of the source properties above.
 target_compile_options(fnc_recomp PRIVATE ${FNC_RECOMP_OPTIONS})
+# The recompiled files are huge: with one compile per 2 GB of RAM, clang ran out of
+# memory on a 16 GB PC. Allow one per 4 GB here, whatever -j the build was started with.
+cmake_host_system_information(RESULT FNC_RAM_MB QUERY TOTAL_PHYSICAL_MEMORY)
+math(EXPR FNC_RECOMP_JOBS "${FNC_RAM_MB} / 4096")
+if(FNC_RECOMP_JOBS LESS 1)
+    set(FNC_RECOMP_JOBS 1)
+endif()
+set_property(GLOBAL APPEND PROPERTY JOB_POOLS fnc_recomp_pool=${FNC_RECOMP_JOBS})
+set_property(TARGET fnc_recomp PROPERTY JOB_POOL_COMPILE fnc_recomp_pool)
+message(STATUS "Recompiled code: at most ${FNC_RECOMP_JOBS} compiles at a time (${FNC_RAM_MB} MB RAM)")
 
 # ---------------------------------------------------------------------------
 # FNCReborn.exe
