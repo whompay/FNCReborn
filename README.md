@@ -100,6 +100,7 @@ it). The useful ones:
 | `resolution_scale` | Internal resolution: `1` (720p) or `2` (1440p) |
 | `fullscreen` | Start in fullscreen (`true`) or a window (`false`) |
 | `texture_cache_memory_limit_soft` / `_hard` | Texture memory in MB. Lower to `1024` / `2048` on a GPU with 4 GB or less |
+| `fnc_nan_repair` | `true` (default) fixes the missing boxers and ring in the last Champion Mode fight |
 | `fnc_tp_back`, `fnc_tp_height`, `fnc_tp_side`, `fnc_tp_fov` | Position and zoom of the camera behind your boxer |
 | `fnc_tp_smooth` | How smoothly that camera follows (`0` rigid to `0.95` very floaty) |
 | `fnc_view_boxer` | Set to `1` if that camera follows your opponent instead of you |
@@ -115,7 +116,7 @@ input. This repository adds the Fight Night Champion-specific parts:
 |---|---|
 | `config/fnc_manifest.toml` | Recompiler configuration: functions static analysis misses |
 | `config/FNCReborn.toml` | Default settings |
-| `project/src/fnc_hooks.cpp` | Frame rate unlock |
+| `project/src/fnc_hooks.cpp` | Frame rate unlock, NaN repair setting |
 | `project/src/player_camera.cpp` | The camera behind your boxer |
 | `project/src/fnc_settings_menu.cpp` | Values for the DISPLAY tab |
 | `project/src/fnc_fps_overlay.cpp` | F1 frame rate counter, F11 fullscreen |
