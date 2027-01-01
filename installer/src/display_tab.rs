@@ -721,9 +721,10 @@ pub fn patch_fe_big(fe_big: &Path) -> Result<bool> {
         let (_, mem, _, _, d1) = read_member(fe_big)?;
         let konst = unrefpack(&mem[d1].1)?;
         if already_patched(&konst)
-            && ROWS.iter().flat_map(|(_, labels)| *labels).all(|label| {
-                konst.windows(label.len()).any(|w| w == label.as_bytes())
-            })
+            && ROWS
+                .iter()
+                .flat_map(|(_, labels)| *labels)
+                .all(|label| konst.windows(label.len()).any(|w| w == label.as_bytes()))
         {
             return Ok(false);
         }
