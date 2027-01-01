@@ -152,6 +152,12 @@ the game this project works with.
 ## Credits
 
 - **FNC Reborn by Whompay**: the project itself.
+- Contributors:
+  - [birinightpagode](https://github.com/birinightpagode): the missing boxers and
+    ring in the last Champion Mode fight.
+  - [HonzoNebro](https://github.com/HonzoNebro): 165, 180 and 240 FPS, and building
+    the recompiler on Linux.
+  - [titooo7](https://github.com/titooo7): fights at the right speed below 60 FPS.
 - [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) by Tom Clay and
   contributors.
 - [Xenia](https://xenia.jp) by Ben Vanik and contributors, which the SDK is
