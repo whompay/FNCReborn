@@ -23,6 +23,9 @@ REXCVAR_DEFINE_INT32(fnc_sim_timer_mode, 2, "Game",
 REXCVAR_DEFINE_DOUBLE(fnc_sim_timer_cap, 4.0, "Game",
                       "Largest fight time step in real time mode, in 1/60 s steps (the game uses 3); "
                       "below 60/cap fps fights slow down again");
+REXCVAR_DEFINE_INT32(fnc_champion_start, 0, "Game",
+                     "For testing: story step a new Champion Mode game starts at (0 = the beginning, "
+                     "48 = the last fight)");
 
 // ---------------------------------------------------------------------------
 // 60 FPS.
@@ -107,4 +110,21 @@ extern "C" void sub_822AA690(PPCContext& __restrict ctx, uint8_t* base) {
   if (step > 0.0f && step < 1.0f) {
     g_fnc_fight_time_us.fetch_add(uint64_t(double(step) * 1e6), std::memory_order_relaxed);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Testing aid: start a new Champion Mode story at a later step.
+// The story is a list of 52 steps (movie_mode collection b7031049 in
+// attribdb.vlt): even steps are fights and training, odd steps are saves.
+// Step 48 is fight_22, the last fight. sub_82D01978 sets the current step;
+// StartNewMovieMode (sub_82DAB4A0) calls it with 0, returning to 0x82DAB4D4.
+// ---------------------------------------------------------------------------
+extern "C" void __imp__sub_82D01978(PPCContext& __restrict ctx, uint8_t* base);
+extern "C" void sub_82D01978(PPCContext& __restrict ctx, uint8_t* base) {
+  int32_t start = REXCVAR_GET(fnc_champion_start);
+  if (ctx.lr == 0x82DAB4D4 && ctx.r4.u32 == 0 && start > 0 && start < 52) {
+    REXLOG_INFO("[FNC-CHAMP] new story starts at step {} (fnc_champion_start)", start);
+    ctx.r4.u64 = uint64_t(start);
+  }
+  __imp__sub_82D01978(ctx, base);
 }
