@@ -26,6 +26,8 @@ REXCVAR_DEFINE_DOUBLE(fnc_sim_timer_cap, 4.0, "Game",
 REXCVAR_DEFINE_INT32(fnc_champion_start, 0, "Game",
                      "For testing: story step a new Champion Mode game starts at (0 = the beginning, "
                      "48 = the last fight)");
+REXCVAR_DEFINE_BOOL(fnc_one_punch_ko, false, "Game",
+                    "For testing: every punch you land on the opponent is a one-punch knockout");
 
 // ---------------------------------------------------------------------------
 // 60 FPS.
@@ -127,4 +129,53 @@ extern "C" void sub_82D01978(PPCContext& __restrict ctx, uint8_t* base) {
     ctx.r4.u64 = uint64_t(start);
   }
   __imp__sub_82D01978(ctx, base);
+}
+
+// ---------------------------------------------------------------------------
+// Testing: one-punch knockouts (fnc_one_punch_ko).
+// sub_823BD918(r3 = boxer that was hit, f1 = damage, r5 = punch) is the game's own
+// roll for a special hit. On a hit it returns 1 and sets health (+16) to 0 and the
+// kind (+72), where 3 comes from the rarest roll and is taken to be the one-punch
+// KO. +12 is the boxer's index; 0 is the player, 1 the opponent.
+// The knockdown itself (sub_823B6EB0) also needs the flags +298 and +299, which the
+// last Champion Mode fight keeps off for the opponent early on, and +295 (damage on).
+// The caller uses only the low byte of r3 and keeps its own copy of the damage.
+// ---------------------------------------------------------------------------
+static uint32_t LoadU32(uint8_t* base, uint32_t addr) {
+  uint32_t v;
+  std::memcpy(&v, GuestPtr(base, addr), 4);
+  return __builtin_bswap32(v);
+}
+static void StoreU32(uint8_t* base, uint32_t addr, uint32_t v) {
+  v = __builtin_bswap32(v);
+  std::memcpy(GuestPtr(base, addr), &v, 4);
+}
+
+extern "C" void __imp__sub_823BD918(PPCContext& __restrict ctx, uint8_t* base);
+extern "C" void sub_823BD918(PPCContext& __restrict ctx, uint8_t* base) {
+  const uint32_t boxer = ctx.r3.u32;
+  const double damage = ctx.f1.f64;
+  __imp__sub_823BD918(ctx, base);
+  if (!REXCVAR_GET(fnc_one_punch_ko)) return;
+  const uint32_t index = LoadU32(base, boxer + 12);
+  REXLOG_INFO("[FNC-KO] boxer {} hit: damage {:.4f}, health {:08X}, flags {}{}{}{}{}, game said {}",
+              index, damage, LoadU32(base, boxer + 16), *GuestPtr(base, boxer + 295),
+              *GuestPtr(base, boxer + 296), *GuestPtr(base, boxer + 297),
+              *GuestPtr(base, boxer + 298), *GuestPtr(base, boxer + 299), ctx.r3.u32 & 0xFF);
+  if (damage <= 0.0 || index != 1) return;
+  StoreU32(base, boxer + 16, 0);  // health 0.0f
+  StoreU32(base, boxer + 72, 3);
+  // The scenario's protection: damage (+295), knockdowns (+298, +299) and the rest.
+  for (uint32_t flag = 293; flag <= 299; ++flag) *GuestPtr(base, boxer + flag) = 1;
+  ctx.r3.u64 = 1;
+}
+
+// sub_823B6EB0(r3 = boxer): drops the boxer if health is low enough and the flags
+// allow it; returns 1 when it does.
+extern "C" void __imp__sub_823B6EB0(PPCContext& __restrict ctx, uint8_t* base);
+extern "C" void sub_823B6EB0(PPCContext& __restrict ctx, uint8_t* base) {
+  const uint32_t boxer = ctx.r3.u32;
+  __imp__sub_823B6EB0(ctx, base);
+  if (!REXCVAR_GET(fnc_one_punch_ko) || !(ctx.r3.u32 & 0xFF)) return;
+  REXLOG_INFO("[FNC-KO] boxer {} goes down", LoadU32(base, boxer + 12));
 }
